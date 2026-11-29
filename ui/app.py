@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from textual import events, markup, on, work
+from textual import events, markup, on, validation, work
 from textual.app import App, ComposeResult
 from textual.containers import (
     Grid,
@@ -399,7 +399,7 @@ class ChatApplication(App):
                         yield Label("Status:")
                         yield Input(placeholder="online", id="settings-status")
                         yield Label("Name:")
-                        yield Input(placeholder="Anon", id="settings-name")
+                        yield Input(placeholder="Anon", id="settings-name", validators=validation.Length(minimum=1))
                         yield Label("TCP port:")
                         yield Input(type="integer", placeholder="0", id="settings-port")
                         yield Button("Change", id="settings-change", disabled=True)
