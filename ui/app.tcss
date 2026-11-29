@@ -91,6 +91,17 @@ FileMessage.ours
 	align-horizontal: right;
 }
 
+FileMessage > VerticalGroup > ProgressBar > Bar
+{
+	width: 1fr;
+}
+
+FileMessage.ours > VerticalGroup > Static
+{
+	text-align: right;
+	width: 1fr;
+}
+
 FileMessage.ours > VerticalGroup
 {
 	border: round $text-primary;
@@ -128,4 +139,37 @@ ChatTab > HorizontalGroup > Button
 	width: 1fr;
 	min-width: 3;
 	max-width: 5;
+}
+
+#settings
+{
+	background: $background;
+ 	Grid
+	{
+		background: $boost;
+		height: auto;
+		layout: grid;
+		grid-size: 2;
+		grid-columns: auto 1fr;
+		Label
+		{
+			width: 100%;
+			padding: 1;
+		}
+		Button
+		{
+			background: $primary;
+		}
+		#settings-warning
+		{
+			width: 100%;
+			padding: 1;
+			display: none;
+			color: $text-warning;
+		}
+		#settings-warning.disp
+		{
+			display: block;
+		}
+	}
 }

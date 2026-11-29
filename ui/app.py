@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from textual import events, markup, on, work
+from textual import events, markup, on, validation, work
 from textual.app import App, ComposeResult
 from textual.containers import (
+    Grid,
     Horizontal,
     HorizontalGroup,
     HorizontalScroll,
@@ -32,6 +33,8 @@ from textual.widgets import (
     ContentSwitcher,
     Footer,
     Header,
+    Input,
+    Label,
     ListItem,
     ListView,
     ProgressBar,
@@ -79,7 +82,10 @@ class DiscoveryEntry(ListItem):
         self.set_text(peer)
 
     def set_text(self, peer: PeerInfo):
-        self._text.update(f"{markup.escape(peer.name)} | {markup.escape(peer.status)}")
+        if peer.status.strip():
+            self._text.update(f"{markup.escape(peer.name)} | {markup.escape(peer.status)}")
+        else:
+            self._text.update(f"{markup.escape(peer.name)}")
     def compose(self) -> ComposeResult:
         yield self._scroll
 
@@ -217,7 +223,8 @@ class ChatTab(Vertical):
     _addr: PeerAddress | None
     _mute: bool
     _transfers: dict[UUID, FileMessage]
-    def __init__(self, addr: PeerAddress | None, name: str, mute: bool = False):
+    curr_peer_name: str
+    def __init__(self, addr: PeerAddress | None, name: str, peer: str, mute: bool = False):
         super().__init__()
         self._chat_log = VerticalScroll(id="chat-log")
         self._chat_log.anchor()
@@ -227,9 +234,11 @@ class ChatTab(Vertical):
         self._addr = addr
         self._mute = mute
         self._transfers = {}
+        self.curr_peer_name = peer
     def append_peer_message(self, ev: MessageReceived) -> None:
         self._chat_log.mount(ChatMessage(markup.escape(ev.name),
                                          markup.escape(ev.text), False))
+        self._curr_peer_name = ev.name
     def append_system_message(self, title: str, text: str) -> None:
         self._chat_log.mount(ChatMessage(title, text, False))
 
@@ -315,8 +324,15 @@ class FileSendFailEvent:
     path: str | Path
     reason: str
 
+@dataclass
+class TabOpenElement:
+    chat_tab: ChatTab
+    tid: str
+    unread: int = 0
+
 AllEvents = (BackendEvent | LogEvent | FailConnectEvent | CloseFailedEvent
              | CloseChatEvent | FileSendFailEvent)
+
 class ChatApplication(App):
     TITLE = "Chateaubriand"
     CSS_PATH = "app.tcss"
@@ -325,7 +341,7 @@ class ChatApplication(App):
     _disc_list_curr: list[PeerInfo]
     _disc_high: DiscoveryEntry | None
     _connected: dict[PeerAddress, str]
-    _tab_open: dict[PeerAddress, tuple[ChatTab, str]]
+    _tab_open: dict[PeerAddress, TabOpenElement]
     def __init__(self, backend_class, config: BackendConfig):
         super().__init__()
         self.event_queue = queue.SimpleQueue()
@@ -334,8 +350,9 @@ class ChatApplication(App):
         self._disc_list_disp = []
         self._disc_list_curr = []
         self._disc_high = None
-        self._connected = {};
-        self._tab_open = {};
+        self._connected = {}
+        self._tab_open = {}
+        self._backend_class = backend_class
 
     def _log_put(self, level: LogLevel, text: str) -> None:
         self.event_queue.put(LogEvent(level, text))
@@ -347,8 +364,27 @@ class ChatApplication(App):
         self.query_one("#system > ChatTab", ChatTab).append_system_message(
                 SYSTEM_NAME,
                 "Choose a peer from the list to chat!\nType '[bold]/help[/bold]' for more info.")
-        self.backend.start()
+        self._reinit_backend()
+        self._repopulate_inputs()
         self.set_interval(0.05, self._event_drainer)
+
+    def _reinit_backend(self) -> None:
+        self.backend.stop()
+        self.backend = self._backend_class(self.config, self._event_put)
+        try:
+            self.backend.start()
+        except BackendError as err:
+            self.query_one("#system > ChatTab", ChatTab).append_system_message(
+                    SYSTEM_NAME,
+                    f"Error starting backend: {markup.escape(str(err))}\nAssigning random port.")
+            self.config = dataclasses.replace(self.config, tcp_port=0)
+            self.backend = self._backend_class(self.config, self._event_put)
+            self.backend.start()
+
+    def _repopulate_inputs(self) -> None:
+        self.query_one("#settings-status", Input).value = self.config.status
+        self.query_one("#settings-name", Input).value = self.config.name
+        self.query_one("#settings-port", Input).value = str(self.backend.tcp_port)
 
     def on_unmount(self) -> None:
         self.backend.stop()
@@ -367,9 +403,18 @@ class ChatApplication(App):
                             yield DiscoveryEntry(peer)
                     with TabbedContent(id="active-chats"): # noqa: SIM117
                         with TabPane("System", id="system"):
-                            yield ChatTab(None, "", True)
-                with Vertical(id="settings"):
-                    yield Static("asd")
+                            yield ChatTab(None, "", "System", True)
+                with Vertical(id="settings"): # noqa: SIM117
+                    with Grid():
+                        yield Label("Status:")
+                        yield Input(placeholder="online", id="settings-status")
+                        yield Label("Name:")
+                        yield Input(placeholder="Anon", id="settings-name", validators=validation.Length(minimum=1))
+                        yield Label("TCP port:")
+                        yield Input(type="integer", placeholder="0", id="settings-port")
+                        yield Button("Change", id="settings-change", disabled=True)
+                        yield Static("Changing name or TCP port requires a backend restart. This will disconnect all peers.",
+                                     id="settings-warning")
                 yield RichLog(id="logs", markup=True)
         yield Footer()
 
@@ -396,16 +441,17 @@ class ChatApplication(App):
         if addr in self._connected:
             return
         if addr in self._tab_open:
-            ct = self._tab_open[addr][0]
-            tid = self._tab_open[addr][1]
+            ct = self._tab_open[addr].chat_tab
+            tid = self._tab_open[addr].tid
         else:
-            ct = ChatTab(addr, self.config.name)
-            tp = TabPane(f"{addr.ip}:{addr.port}" if name is None else name, ct)
+            tn = f"{addr.ip}:{addr.port}" if name is None else name
+            ct = ChatTab(addr, self.config.name, tn)
+            tp = TabPane(markup.escape(tn), ct)
             await self.query_one("#active-chats", TabbedContent).add_pane(tp)
             tid = typing.cast(str, tp.id)
         ct.append_system_message(SYSTEM_NAME, f"Connecting to {name} ({addr.ip}:{addr.port})...")
         self.query_one("#active-chats", TabbedContent).active = tid
-        self._tab_open[addr] = (ct, tid)
+        self._tab_open[addr] = TabOpenElement(ct, tid)
         self._connect1(addr, name, tid)
 
     @work(thread=True)
@@ -455,6 +501,14 @@ class ChatApplication(App):
                 await disc_list_el.extend([DiscoveryEntry(p) for p in self._disc_list_curr[i:]])
         self._disc_list_disp = self._disc_list_curr
 
+    @on(TabbedContent.TabActivated, "#active-chats")
+    def _clear_unread_on_tab(self, ev: TabbedContent.TabActivated):
+        if not isinstance(ev.pane, TabPane):
+            return
+        ct = ev.pane.query_one("ChatTab", ChatTab)
+        if ct._addr is not None:
+            self._reset_unread(ct._addr)
+
     @on(ChatSend)
     def _chat_send(self, ev: ChatSend) -> None:
         if not isinstance(ev.addr, PeerAddress):
@@ -462,7 +516,7 @@ class ChatApplication(App):
         try:
             self.backend.send_message(ev.addr, ev.text)
         except BackendError as err:
-            self._tab_open[ev.addr][0].append_system_message(
+            self._tab_open[ev.addr].chat_tab.append_system_message(
                     SYSTEM_NAME,
                     f"Failed to send message to {ev.addr.ip}:{ev.addr.port}: {err!s}")
 
@@ -486,6 +540,49 @@ class ChatApplication(App):
         except BackendError as err:
             self.event_queue.put(FileSendFailEvent(ev.addr, ev.path, str(err)))
 
+    @on(Input.Changed, "#settings > Grid > Input")
+    def _update_setting_values(self, ev: Input.Changed) -> None:
+        e_status = self.query_one("#settings-status", Input)
+        e_name = self.query_one("#settings-name", Input)
+        e_port = self.query_one("#settings-port", Input)
+        valid = e_status.is_valid and e_name.is_valid and e_port.is_valid
+        if valid:
+            n_status: str = e_status.value
+            n_name: str = e_name.value
+            n_port: int = int(e_port.value)
+            changed = (n_status != self.config.status
+                       or n_name != self.config.name
+                       or n_port != self.backend.tcp_port)
+        else:
+            n_status = ""
+            n_name = ""
+            n_port = -1
+            changed = False
+        self.query_one("#settings-change", Button).disabled = not changed or not valid
+        self.query_one("#settings-warning", Static).set_class(
+                n_name != self.config.name or n_port != self.backend.tcp_port,
+                "disp")
+
+    @on(Button.Pressed, "#settings-change")
+    def _update_settings(self, ev: Button.Pressed) -> None:
+        e_status = self.query_one("#settings-status", Input)
+        e_name = self.query_one("#settings-name", Input)
+        e_port = self.query_one("#settings-port", Input)
+        valid = e_status.is_valid and e_name.is_valid and e_port.is_valid
+        if not valid:
+            return
+        n_status: str = e_status.value
+        n_name: str = e_name.value
+        n_port: int = int(e_port.value)
+        restart = n_name != self.config.name or n_port != self.backend.tcp_port
+        if restart:
+            self.config = dataclasses.replace(self.config, name=n_name, tcp_port=n_port, status=n_status)
+            self._reinit_backend()
+        elif n_status != self.config.status:
+            self.config = dataclasses.replace(self.config, status=n_status)
+            self.backend.set_status(n_status)
+        self._repopulate_inputs()
+
     async def _event_drainer(self) -> None:
         needs_disc_update: bool = False
         while True:
@@ -502,6 +599,7 @@ class ChatApplication(App):
                     self.query_one("#system > ChatTab", ChatTab).append_system_message(
                             SYSTEM_NAME,
                             f"Failed to connect to {markup.escape(name) + ' ' if name is not None else ''}({addr.ip}:{addr.port}).")
+                    self._increment_unread(addr, markup.escape(name) if name is not None else f"{addr.ip}:{addr.port}")
                 case PeerOnline(_):
                     needs_disc_update = True
                 case PeerChanged(_):
@@ -511,44 +609,59 @@ class ChatApplication(App):
                 case PeerConnected(addr=addr, name=name):
                     self._connected[addr] = name
                     if addr not in self._tab_open:
-                        ct = ChatTab(addr, self.config.name)
-                        tp = TabPane(f"{markup.escape(name)}", ct)
+                        ct = ChatTab(addr, self.config.name, name)
+                        tp = TabPane(markup.escape(name), ct)
                         await self.query_one("#active-chats", TabbedContent).add_pane(tp)
                         tid = typing.cast(str, tp.id)
-                        self._tab_open[addr] = (ct, tid)
-                    self._tab_open[addr][0].append_system_message(
+                        self._tab_open[addr] = TabOpenElement(ct, tid)
+                    self._tab_open[addr].chat_tab.append_system_message(
                             SYSTEM_NAME,
                             f"Connected to {markup.escape(name)} ({addr.ip}:{addr.port})")
-                    tc = self.query_one("#active-chats", TabbedContent)
-                    tab = tc.get_tab(self._tab_open[addr][1])
-                    tab.label = name
+                    self._increment_unread(addr, name)
                 case PeerDisconnected(addr=addr, name=name, reason=reason):
                     del self._connected[addr]
-                    self._tab_open[addr][0].append_system_message(
+                    self._tab_open[addr].chat_tab.append_system_message(
                             SYSTEM_NAME,
                             f"Peer disconnected. Reason: {markup.escape(reason)}")
+                    self._increment_unread(addr, name)
                 case MessageReceived(addr=addr, name=name, text=text, timestamp=_):
-                    self._tab_open[addr][0].append_peer_message(ev)
+                    self._tab_open[addr].chat_tab.append_peer_message(ev)
+                    self._increment_unread(addr, name)
                 case CloseFailedEvent(addr=addr):
-                    self._tab_open[addr][0].append_system_message(
+                    self._tab_open[addr].chat_tab.append_system_message(
                             SYSTEM_NAME,
                             "Disconnect the peer before running [bold]'/close'[/bold]")
                 case CloseChatEvent(addr=addr):
                     self.query_one("#active-chats", TabbedContent).active = "system"
-                    self.query_one("#active-chats", TabbedContent).remove_pane(self._tab_open[addr][1])
+                    self.query_one("#active-chats", TabbedContent).remove_pane(self._tab_open[addr].tid)
                     del self._tab_open[addr]
                 case FileSendFailEvent(addr=addr, path=path, reason=reason):
-                    self._tab_open[addr][0].append_system_message(
+                    self._tab_open[addr].chat_tab.append_system_message(
                             SYSTEM_NAME,
                             f"Failed to send {path!s}. Reason: {markup.escape(reason)}")
                 case TransferProgress(transfer=transfer):
-                    self._tab_open[transfer.addr][0].update_file_message(ev)
+                    self._tab_open[transfer.addr].chat_tab.update_file_message(ev)
+                    if transfer.bytes_transferred == 0:
+                        self._increment_unread(addr, transfer.name)
                 case TransferFinished(transfer=transfer):
-                    self._tab_open[transfer.addr][0].update_file_message(ev)
+                    self._tab_open[transfer.addr].chat_tab.update_file_message(ev)
                 case TransferFailed(transfer=transfer):
-                    self._tab_open[transfer.addr][0].update_file_message(ev)
+                    self._tab_open[transfer.addr].chat_tab.update_file_message(ev)
                 case _:
                     pass
 
         if needs_disc_update:
             await self._disc_update()
+
+    def _increment_unread(self, addr: PeerAddress, name: str) -> None:
+        tc = self.query_one("#active-chats", TabbedContent)
+        if tc.active != self._tab_open[addr].tid:
+            self._tab_open[addr].unread += 1
+            tab = tc.get_tab(self._tab_open[addr].tid)
+            tab.label = f"[bold]({self._tab_open[addr].unread})[/bold] {markup.escape(name)}"
+
+    def _reset_unread(self, addr: PeerAddress) -> None:
+        tc = self.query_one("#active-chats", TabbedContent)
+        self._tab_open[addr].unread = 0
+        tab = tc.get_tab(self._tab_open[addr].tid)
+        tab.label = self._tab_open[addr].chat_tab.curr_peer_name

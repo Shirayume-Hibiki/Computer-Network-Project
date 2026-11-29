@@ -29,6 +29,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     name: str = args.name if args.name else anon_name()
+    status: str = args.status if args.status else "online"
     port: int = 0
     mock: bool = args.mock
     try:
@@ -39,6 +40,7 @@ if __name__ == "__main__":
         port = 0
     config: BackendConfig = BackendConfig(
             name=name,
+            status=status,
             tcp_port=port)
     app = ChatApplication(MockPeerBackend if mock else PeerBackend, config)
     app.run()
