@@ -159,6 +159,7 @@ ChatTab > HorizontalGroup > Button
 		Button
 		{
 			background: $primary;
+			color: $text;
 		}
 		#settings-warning
 		{
