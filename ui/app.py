@@ -86,6 +86,7 @@ class DiscoveryEntry(ListItem):
             self._text.update(f"{markup.escape(peer.name)} | {markup.escape(peer.status)}")
         else:
             self._text.update(f"{markup.escape(peer.name)}")
+        self.tooltip = f"{markup.escape(peer.name)}\n[bold]Status: [/bold]{peer.status}\n[bold]Address: [/bold]{peer.addr.ip}:{peer.addr.port}"
     def compose(self) -> ComposeResult:
         yield self._scroll
 
