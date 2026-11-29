@@ -643,7 +643,7 @@ class ChatApplication(App):
                 case TransferProgress(transfer=transfer):
                     self._tab_open[transfer.addr].chat_tab.update_file_message(ev)
                     if transfer.bytes_transferred == 0:
-                        self._increment_unread(addr, transfer.name)
+                        self._increment_unread(transfer.addr, transfer.name)
                 case TransferFinished(transfer=transfer):
                     self._tab_open[transfer.addr].chat_tab.update_file_message(ev)
                 case TransferFailed(transfer=transfer):
