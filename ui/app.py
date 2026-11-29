@@ -18,6 +18,7 @@ from uuid import UUID
 from textual import events, markup, on, work
 from textual.app import App, ComposeResult
 from textual.containers import (
+    Grid,
     Horizontal,
     HorizontalGroup,
     HorizontalScroll,
@@ -32,6 +33,8 @@ from textual.widgets import (
     ContentSwitcher,
     Footer,
     Header,
+    Input,
+    Label,
     ListItem,
     ListView,
     ProgressBar,
@@ -79,7 +82,10 @@ class DiscoveryEntry(ListItem):
         self.set_text(peer)
 
     def set_text(self, peer: PeerInfo):
-        self._text.update(f"{markup.escape(peer.name)} | {markup.escape(peer.status)}")
+        if peer.status.strip():
+            self._text.update(f"{markup.escape(peer.name)} | {markup.escape(peer.status)}")
+        else:
+            self._text.update(f"{markup.escape(peer.name)}")
     def compose(self) -> ComposeResult:
         yield self._scroll
 
@@ -334,8 +340,9 @@ class ChatApplication(App):
         self._disc_list_disp = []
         self._disc_list_curr = []
         self._disc_high = None
-        self._connected = {};
-        self._tab_open = {};
+        self._connected = {}
+        self._tab_open = {}
+        self._backend_class = backend_class
 
     def _log_put(self, level: LogLevel, text: str) -> None:
         self.event_queue.put(LogEvent(level, text))
@@ -347,8 +354,27 @@ class ChatApplication(App):
         self.query_one("#system > ChatTab", ChatTab).append_system_message(
                 SYSTEM_NAME,
                 "Choose a peer from the list to chat!\nType '[bold]/help[/bold]' for more info.")
-        self.backend.start()
+        self._reinit_backend()
+        self._repopulate_inputs()
         self.set_interval(0.05, self._event_drainer)
+
+    def _reinit_backend(self) -> None:
+        self.backend.stop()
+        self.backend = self._backend_class(self.config, self._event_put)
+        try:
+            self.backend.start()
+        except BackendError as err:
+            self.query_one("#system > ChatTab", ChatTab).append_system_message(
+                    SYSTEM_NAME,
+                    f"Error starting backend: {markup.escape(str(err))}\nAssigning random port.")
+            self.config = dataclasses.replace(self.config, tcp_port=0)
+            self.backend = self._backend_class(self.config, self._event_put)
+            self.backend.start()
+
+    def _repopulate_inputs(self) -> None:
+        self.query_one("#settings-status", Input).value = self.config.status
+        self.query_one("#settings-name", Input).value = self.config.name
+        self.query_one("#settings-port", Input).value = str(self.backend.tcp_port)
 
     def on_unmount(self) -> None:
         self.backend.stop()
@@ -368,8 +394,17 @@ class ChatApplication(App):
                     with TabbedContent(id="active-chats"): # noqa: SIM117
                         with TabPane("System", id="system"):
                             yield ChatTab(None, "", True)
-                with Vertical(id="settings"):
-                    yield Static("asd")
+                with Vertical(id="settings"): # noqa: SIM117
+                    with Grid():
+                        yield Label("Status:")
+                        yield Input(placeholder="online", id="settings-status")
+                        yield Label("Name:")
+                        yield Input(placeholder="Anon", id="settings-name")
+                        yield Label("TCP port:")
+                        yield Input(type="integer", placeholder="0", id="settings-port")
+                        yield Button("Change", id="settings-change", disabled=True)
+                        yield Static("Changing name or TCP port requires a backend restart. This will disconnect all peers.",
+                                     id="settings-warning")
                 yield RichLog(id="logs", markup=True)
         yield Footer()
 
@@ -485,6 +520,49 @@ class ChatApplication(App):
             self.backend.send_file(ev.addr, ev.path)
         except BackendError as err:
             self.event_queue.put(FileSendFailEvent(ev.addr, ev.path, str(err)))
+
+    @on(Input.Changed, "#settings > Grid > Input")
+    def _update_setting_values(self, ev: Input.Changed) -> None:
+        e_status = self.query_one("#settings-status", Input)
+        e_name = self.query_one("#settings-name", Input)
+        e_port = self.query_one("#settings-port", Input)
+        valid = e_status.is_valid and e_name.is_valid and e_port.is_valid
+        if valid:
+            n_status: str = e_status.value
+            n_name: str = e_name.value
+            n_port: int = int(e_port.value)
+            changed = (n_status != self.config.status
+                       or n_name != self.config.name
+                       or n_port != self.backend.tcp_port)
+        else:
+            n_status = ""
+            n_name = ""
+            n_port = -1
+            changed = False
+        self.query_one("#settings-change", Button).disabled = not changed or not valid
+        self.query_one("#settings-warning", Static).set_class(
+                n_name != self.config.name or n_port != self.backend.tcp_port,
+                "disp")
+
+    @on(Button.Pressed, "#settings-change")
+    def _update_settings(self, ev: Button.Pressed) -> None:
+        e_status = self.query_one("#settings-status", Input)
+        e_name = self.query_one("#settings-name", Input)
+        e_port = self.query_one("#settings-port", Input)
+        valid = e_status.is_valid and e_name.is_valid and e_port.is_valid
+        if not valid:
+            return
+        n_status: str = e_status.value
+        n_name: str = e_name.value
+        n_port: int = int(e_port.value)
+        restart = n_name != self.config.name or n_port != self.backend.tcp_port
+        if restart:
+            self.config = dataclasses.replace(self.config, name=n_name, tcp_port=n_port, status=n_status)
+            self._reinit_backend()
+        elif n_status != self.config.status:
+            self.config = dataclasses.replace(self.config, status=n_status)
+            self.backend.set_status(n_status)
+        self._repopulate_inputs()
 
     async def _event_drainer(self) -> None:
         needs_disc_update: bool = False
